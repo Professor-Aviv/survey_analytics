@@ -185,7 +185,11 @@ const E=(()=> {
   for(const a of h1s)add('H1:'+a,a,q.filter(z=>z.h1===a),'H1 · Overall measures');
   const overall=q.filter(z=>z.h1==='ממוצע כללי'&&!/Additional manager/i.test(z.role));
   add('overall-no-add','ממוצע כללי ללא מנהל נוסף',overall,'H1 · Overall measures');
-  for(const s of h2s){const [a,b]=JSON.parse(s);add('H2:'+s,b,q.filter(z=>z.h1===a&&z.h2===b),'H2 · Chapters')}
+  for(const s of h2s){const [a,b]=JSON.parse(s);
+   // Client-approved 2026 reporting convention: exclude the accommodation item from this chapter only.
+   const qs=q.filter(z=>z.h1===a&&z.h2===b&&!(a==='תנאי שירות'&&b==='תנאים כלליים'&&z.id==='Q-GC'&&z.title.includes('מגורים')));
+   add('H2:'+s,b,qs,'H2 · Chapters')
+  }
   for(const z of q)add('Q:'+z.id,z.label+(z.role?' · '+z.role:''),[z],'Questions · '+(z.h2||z.h1||'Other'));
   if(counts.missingRegion)warnings.push(counts.missingRegion+' records with missing region.');
   if(counts.missingTenure)warnings.push(counts.missingTenure+' records with missing tenure.');
@@ -294,7 +298,7 @@ const E=(()=> {
  return {parse,dimensions,presetTemplates,fresh,metricList,validate,build,statName,statDefs,sortLabels};
 })();
 
-/* Client-facing presentation. All statistics come from the unchanged E.build engine. */
+/* Client-facing presentation. All score aggregation uses E.build; regional deltas use a separate matched cohort. */
 const C=(()=>{
  const titles=['מרוכזת מלונות','כל השאלות לפי אזורים','כל השאלות לפי מלונות','מלון וותק','מחלקות','מחלקות ראשיות','מנהלים מלונות','מנהלים כל השאלות','מנהל נוסף','מנהל נוסף שני'];
  const nums=['1','2','3','4','5','5ב','6','7','8','9'];
@@ -306,7 +310,7 @@ const C=(()=>{
  // Disclosure is a presentation-only decision. Build means and benchmarks using all eligible observations.
  function displayCell(z,stat,s){
   const v=z[stat],n=s.displayMinN??1;
-  const suppressed=v!=null&&((stat==='meanNew'&&z.nNew<n)||(stat==='meanOld'&&z.nOld<n)||(stat==='delta'&&(z.nNew<n||z.nOld<n)));
+  const suppressed=v!=null&&((stat==='meanNew'&&z.nNew<n)||(stat==='meanOld'&&z.nOld<n)||(stat==='delta'&&(z.nNew<n||z.nOld<n||(z.deltaNNew??z.nNew)<n||(z.deltaNOld??z.nOld)<n)));
   return {v:suppressed?null:v,suppressed};
  }
  const displayColor=s=>/^#[0-9a-f]{6}$/i.test(s.suppressionColor||'')?s.suppressionColor:'#E8E0F2';
@@ -324,6 +328,38 @@ const C=(()=>{
  function regYear(meta,key,y){return [...(meta.get(key)?.years[y]||[])].sort(regsort).join(' / ')||'—'}
  function statLabel(s,years){return {nNew:'N '+years[1],meanNew:String(years[1]),nOld:'N '+years[0],meanOld:String(years[0]),delta:'פער'}[s]}
  function fullLabel(ds,m){return m.id.startsWith('Q:')?ds.q[m.qs[0]].title:m.label}
+ function chapterContains(ds,chapter,qMetric){
+  const first=ds.q[chapter.qs[0]];
+  return qMetric.qs.every(i=>chapter.qs.includes(i)||(first&&ds.q[i]?.h1===first.h1&&ds.q[i]?.h2===first.h2));
+ }
+ // Regional differences compare the same canonical hotels in their current-year region.
+ // The annual report is computed separately, from the unmodified historical attributes.
+ function regionalComparison(ds,t,meta){
+  const [old,cur]=ds.years,current=new Map(),eligible=new Map();
+  const allowed=h=>!h.missing&&(h.cmp==='Yes'||(t.allowProvisional&&h.cmp==='Provisional'));
+  for(const r of ds.records){
+   const h=r.dims.hotel,reg=r.dims.regionRollup;
+   if(!allowed(h))continue;
+   eligible.set(h.key,(eligible.get(h.key)||0)|(r.year===old?1:2));
+   if(r.year===cur&&!reg.missing){let m=current.get(h.key);if(!m){m=new Map();current.set(h.key,m)}m.set(reg.key,reg)}
+  }
+  const assigned=new Map();
+  for(const [key,flag] of eligible)if(flag===3){
+   const m=current.get(key);
+   // Never arbitrarily allocate an ambiguous current region.
+   if(m?.size>1)throw Error('Ambiguous current-year region for matched hotel: '+(meta.get(key)?.label||key));
+   if(m?.size===1)assigned.set(key,m.values().next().value);
+  }
+  const records=ds.records.filter(r=>allowed(r.dims.hotel)&&assigned.has(r.dims.hotel.key)).map(r=>({...r,dims:{...r.dims,regionRollup:assigned.get(r.dims.hotel.key)}}));
+  const rt={...E.fresh(),rows:['regionRollup'],cols:[],metrics:t.metrics,customMetrics:t.customMetrics,allowProvisional:t.allowProvisional,presence:'union',minN:1,minCompareN:1};
+  const rp=E.build({...ds,records},rt),groups=new Map(rp.rowGroups.map(g=>[g.parts[0].label,g]));
+  const matchedCell=(region,i)=>{const g=groups.get(region);return g&&rp.colGroups.length?rp.cell(g,rp.colGroups[0],i):{delta:null,nOld:null,nNew:null}};
+  const newHotels=[...meta.values()].filter(v=>v.years[cur]&&!v.years[old]).map(v=>v.label);
+  let note='הפער לסקר הקודם חושב על מלונות שנסקרו בשתי השנים לפי השיוך הנוכחי לאזורים.';
+  if(newHotels.length===1)note+=' '+newHotels[0]+' (חדש) אינו נכלל בחישוב הפער.';
+  else if(newHotels.length>1)note+=' מלונות חדשים שאינם נכללים בחישוב הפער: '+newHotels.join(', ')+'.';
+  return {matchedCell,note};
+ }
  function metricOrder(ds,p,details){
   const ms=p.metrics,idx=ms.map((m,i)=>({m,i}));
   if(!details)return idx;
@@ -334,7 +370,7 @@ const C=(()=>{
   const overall=idx.find(x=>x.m.id.startsWith('H1:')||x.m.id==='overall-no-add');
   for(const c of chapters){const isOverall=ds.q[c.m.qs[0]]?.h1==='ממוצע כללי';
    if(!isOverall&&overall&&!added.has(overall.i))add(overall);
-   for(const q of idx.filter(x=>x.m.id.startsWith('Q:')&&x.m.qs.every(i=>c.m.qs.includes(i))))add(q);
+   for(const q of idx.filter(x=>x.m.id.startsWith('Q:')&&chapterContains(ds,c.m,x.m)))add(q);
    add(c);
   }
   if(overall)add(overall);idx.forEach(add);return out
@@ -348,12 +384,24 @@ const C=(()=>{
   if(index===0)st.push('gap');
   const isMatrix=index===1||index===2;
   let metricList=metricOrder(ds,p,index===1||index===2||index===7);
-  if(index===7){const a=p.metrics.map((m,i)=>({m,i})),out=[],seen=new Set(),add=x=>{if(x&&!seen.has(x.i)){out.push(x);seen.add(x.i)}};add(a.find(x=>x.m.id.startsWith('H1:')||x.m.id==='overall-no-add'));for(const chap of a.filter(x=>x.m.id.startsWith('H2:'))){add(chap);a.filter(x=>x.m.id.startsWith('Q:')&&x.m.qs.every(i=>chap.m.qs.includes(i))).forEach(add)}a.forEach(add);metricList=out;}
-  function val(a,b,m){const z=p.cell(a,b,m.i);return st.map(stat=>{if(stat==='gap')return {v:null,stat,cls:'gap'};const d=displayCell(z,stat,s);return {v:d.v,stat,cls:d.suppressed?'suppressed':color(d.v,stat,m.m.label==='תנאים כלליים'||ds.q[m.m.qs[0]]?.h1==='תנאי שירות',s)}})}
+  if(index===7){const a=p.metrics.map((m,i)=>({m,i})),out=[],seen=new Set(),add=x=>{if(x&&!seen.has(x.i)){out.push(x);seen.add(x.i)}};add(a.find(x=>x.m.id.startsWith('H1:')||x.m.id==='overall-no-add'));for(const chap of a.filter(x=>x.m.id.startsWith('H2:'))){add(chap);a.filter(x=>x.m.id.startsWith('Q:')&&chapterContains(ds,chap.m,x.m)).forEach(add)}a.forEach(add);metricList=out;}
+  const regional=index<3?regionalComparison(ds,t,meta):null;
+  function val(a,b,m){
+   let z=p.cell(a,b,m.i);
+   if(regional){
+    const g=index===0?a:b,id=g.ids[0],label=g.parts[0]?.label;
+    // Region rollups, Table 2's named regional groups, and its 'other' subtotal only.
+    // Never replace company or individual hotel/business-unit differences.
+    if(id==='regionRollup'||id==='otherOnly'||(id==='regionDetail'&&order.includes(label))){
+     const v=regional.matchedCell(label,m.i);
+     z={...z,delta:v.delta,deltaNOld:v.nOld??0,deltaNNew:v.nNew??0};
+    }
+   }
+   return st.map(stat=>{if(stat==='gap')return {v:null,stat,cls:'gap'};const d=displayCell(z,stat,s);return {v:d.v,stat,cls:d.suppressed?'suppressed':color(d.v,stat,m.m.label==='תנאים כלליים'||ds.q[m.m.qs[0]]?.h1==='תנאי שירות',s)}})}
   function mkBand(label,sub=''){return {label,sub}}
   const measureBands=metricList.map(m=>mkBand(fullLabel(ds,m.m)));
   const report={index,num:nums[index],title:titles[index],years,settings:{...s},tables,counts:p.selectedCounts,notes:[]};
-  if(index===0||index===2)report.notes.push('מלון משויך לתצוגה לפי אזור 2026 כשקיים, אך ממוצעי האזור מחושבים לפי השיוך בפועל בכל שנה.');
+  if(regional)report.notes.push(regional.note);
   if(index>=6)report.notes.push('ההשוואה לפי מזהה מנהל תקני, תפקיד ניהולי ומלון; אין השוואה כשאין תצפיות בשתי השנים.');
   if(index===3)report.notes.push('תצפיות ללא ותק אינן נכללות בפילוח הוותק.');
   if(index===4||index===5)report.notes.push('התאמת מחלקות מבוססת על תוויות זהות או התאמות מאושרות.');
@@ -467,7 +515,7 @@ const C=(()=>{
   if(!legacy){add(['טבלה '+r.num+' · '+r.title],[1],30);merge(0,0,width-1);
   add([r.years[1]+' לעומת '+r.years[0]+' | סף N לתצוגה: '+r.settings.displayMinN],[2],23);merge(1,0,width-1);
   add(['ספי צבע: גבוה > '+r.settings.high+' | נמוך < '+r.settings.low+' | שיפור > '+r.settings.gain+' | ירידה < '+r.settings.loss+' | תנאים כלליים: '+r.settings.serviceHigh+' / '+r.settings.serviceLow+'; פער '+r.settings.serviceGain+' / '+r.settings.serviceLoss],[2],26);merge(2,0,width-1);
-  for(const note of r.notes){let i=rows.length;add([note],[2],25);merge(i,0,width-1)}
+  if(r.index!==1)for(const note of r.notes){let i=rows.length;add([note],[2],25);merge(i,0,width-1)}
   }
   for(const t of r.tables){
    const st=t.st,L=t.leftHeaders.length,W=L+t.bands.length*st.length;left=Math.max(left,L);
@@ -486,6 +534,7 @@ const C=(()=>{
    add([],[],9)
   }
   if(legacy){for(const note of ['טבלה '+r.num+' · '+r.title+' | '+r.years[1]+' לעומת '+r.years[0]+' | סף N לתצוגה: '+r.settings.displayMinN,'ספי צבע: גבוה > '+r.settings.high+' | נמוך < '+r.settings.low+' | שיפור > '+r.settings.gain+' | ירידה < '+r.settings.loss+' | תנאים כלליים: '+r.settings.serviceHigh+' / '+r.settings.serviceLow+'; פער '+r.settings.serviceGain+' / '+r.settings.serviceLoss,...r.notes]){let i=rows.length;add([note],[2],23);merge(i,0,width-1)}}
+  if(r.index===1)for(const note of r.notes){let i=rows.length;add([note],[2],25);merge(i,0,width-1)}
   if((r.settings.displayMinN??1)>1||r.settings.suppressionNoteCustomized){let i=rows.length;add(['',displayNote(r.settings)],[52,2],28);merge(i,1,width-1)}
   const cols=Array.from({length:max},(_,i)=>({wch:legacy?(i===0?13:i===1?28:r.tables[0].st[(i-2)%r.tables[0].st.length]==='gap'?3:r.tables[0].st[(i-2)%r.tables[0].st.length].startsWith('n')?7:10):i<left?(i===0?(left===1?58:29):26):12}));
   return {rows,styles,merges,heights,cols,left,width,legacy};
