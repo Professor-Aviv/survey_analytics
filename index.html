@@ -354,10 +354,31 @@ const C=(()=>{
   const rt={...E.fresh(),rows:['regionRollup'],cols:[],metrics:t.metrics,customMetrics:t.customMetrics,allowProvisional:t.allowProvisional,presence:'union',minN:1,minCompareN:1};
   const rp=E.build({...ds,records},rt),groups=new Map(rp.rowGroups.map(g=>[g.parts[0].label,g]));
   const matchedCell=(region,i)=>{const g=groups.get(region);return g&&rp.colGroups.length?rp.cell(g,rp.colGroups[0],i):{delta:null,nOld:null,nNew:null}};
-  const newHotels=[...meta.values()].filter(v=>v.years[cur]&&!v.years[old]).map(v=>v.label);
-  let note='הפער לסקר הקודם חושב על מלונות שנסקרו בשתי השנים לפי השיוך הנוכחי לאזורים.';
-  if(newHotels.length===1)note+=' '+newHotels[0]+' (חדש) אינו נכלל בחישוב הפער.';
-  else if(newHotels.length>1)note+=' מלונות חדשים שאינם נכללים בחישוב הפער: '+newHotels.join(', ')+'.';
+  // Describe the annual-versus-matched comparison populations, using the input years
+  // and actual hotel affiliations. This is report text only; do not alter matchedCell.
+  const joinHeb=xs=>xs.length<=1?xs.join(''):xs.slice(0,-1).join(', ')+' ו'+xs[xs.length-1];
+  const nameSort=(a,b)=>a.localeCompare(b,'he');
+  const affected=new Set(),moves=new Map(),newHotels=[],oldOnly=[];
+  for(const v of meta.values()){
+   const before=v.years[old],after=v.years[cur];
+   if(after&&!before){newHotels.push(v.label);for(const r of after)affected.add(r);continue}
+   if(before&&!after){oldOnly.push(v.label);for(const r of before)affected.add(r);continue}
+   if(!before||!after)continue;
+   const changed=before.size!==after.size||[...before].some(r=>!after.has(r));
+   if(changed){
+    for(const r of before)affected.add(r);for(const r of after)affected.add(r);
+    if(after.size===1){const r=[...after][0];if(!moves.has(r))moves.set(r,[]);moves.get(r).push(v.label)}
+   }
+  }
+  const details=[...moves].sort((a,b)=>regsort(a[0],b[0])).map(([reg,names])=>joinHeb(names.sort(nameSort))+' ב'+reg);
+  newHotels.sort(nameSort);oldOnly.sort(nameSort);
+  if(newHotels.length===1)details.push(newHotels[0]+', החדש, לא נכלל');
+  else if(newHotels.length>1)details.push('מלונות חדשים אינם נכללים: '+joinHeb(newHotels));
+  if(oldOnly.length)details.push('מלונות שנסקרו רק ב-'+old+' אינם נכללים: '+joinHeb(oldOnly));
+  const regions=[...affected].sort(regsort);
+  const note=regions.length||details.length
+   ?(regions.length?joinHeb(regions)+': ':'')+'ציון '+old+' מוצג כפי שפורסם, לפי השיוך לאזורים ב-'+old+'. הפער חושב על אותם מלונות בשתי השנים לפי השיוך הנוכחי'+(details.length?' ('+details.join('; ')+')':'')+', ולכן הוא אינו שווה להפרש בין העמודות.'
+   :'ציוני השנים מוצגים לפי השיוך לאזורים בפועל בכל שנה. הפער חושב על אותם מלונות בשתי השנים לפי השיוך הנוכחי.';
   return {matchedCell,note};
  }
  function metricOrder(ds,p,details){
@@ -408,7 +429,7 @@ const C=(()=>{
   if(isMatrix){
    const a=p.rowGroups[0],g=p.colGroups,company=g.find(z=>!z.parts.length);
    const reg=z=>z.parts[0]?.label,benchmark=z=>z.benchmark;
-   const matrix=(title,groups)=>{if(!groups.length)return;let bands=groups.map(z=>{let label=!z.parts.length?'פתאל':z.parts[0].label;let sub='';if(z.ids[0]==='hotel'){let r0=regYear(meta,z.parts[0].key,years[0]),r1=regYear(meta,z.parts[0].key,years[1]);if(r0!==r1)sub=years[0]+': '+r0+' | '+years[1]+': '+r1;}return mkBand(label,sub)});let rows=metricList.map(m=>({kind:m.m.id.startsWith('Q:')?'detail':'summary',left:[fullLabel(ds,m.m)],cells:groups.flatMap(b=>val(a,b,m))}));tables.push({title,leftHeaders:['שאלה / פרק'],bands,rows,st})};
+   const matrix=(title,groups)=>{if(!groups.length)return;let bands=groups.map(z=>{let label=!z.parts.length?'רשת פתאל':z.parts[0].label;let sub='';if(z.ids[0]==='hotel'){let r0=regYear(meta,z.parts[0].key,years[0]),r1=regYear(meta,z.parts[0].key,years[1]);if(r0!==r1)sub=years[0]+': '+r0+' | '+years[1]+': '+r1;}return mkBand(label,sub)});let rows=metricList.map(m=>({kind:m.m.id.startsWith('Q:')?'detail':'summary',left:[fullLabel(ds,m.m)],cells:groups.flatMap(b=>val(a,b,m))}));tables.push({title,leftHeaders:['שאלה / פרק'],bands,rows,st})};
    if(index===1){
     let actual=g.filter(z=>z.parts.length&&!benchmark(z)),region=actual.filter(z=>order.includes(reg(z))).sort((a,b)=>regsort(reg(a),reg(b))),other=actual.filter(z=>!order.includes(reg(z)));
     matrix('פתאל · אזורים ויחידות מטה',[company,...region,...g.filter(z=>benchmark(z)),...other].filter(Boolean));
@@ -431,7 +452,7 @@ const C=(()=>{
      if(index===0){rows.push(dataRow(z,'detail',[reg,hotel]));let old=regYear(meta,z.parts[0].key,years[0]),cur=regYear(meta,z.parts[0].key,years[1]);if(old!=='—'&&cur!=='—'&&old!==cur)report.notes.push('שינוי שיוך: '+hotel+' · '+years[0]+': '+old+' · '+years[1]+': '+cur);}
      else rows.push(dataRow(z,z.parts.length===1?'summary':'detail',[hotel,sub||'סה״כ מלון']));
     }
-    if(index===0){let z=regionGroups.find(x=>x.parts[0].label===reg);if(z)rows.push(dataRow(z,'summary',[reg,'סה״כ אזור '+reg]));if(company)rows.push(dataRow(company,'company',['','פתאל · כלל החברה']))}
+    if(index===0){let z=regionGroups.find(x=>x.parts[0].label===reg);if(z)rows.push(dataRow(z,'summary',[reg,'סה״כ אזור '+reg]));if(company)rows.push(dataRow(company,'company',['','רשת פתאל']))}
    }
    tables.push({title:'',leftHeaders:headers,bands:measureBands,rows,st});
   }
